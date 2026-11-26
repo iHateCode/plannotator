@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAnnotateServer } from "./annotate";
 import { resolveAnnotateTarget } from "../../apps/hook/server/annotate-resolution";
-import { resetMarkdownExtensionsCache } from "../shared/markdown-extensions";
+import { getCodeExtensions, resetMarkdownExtensionsCache } from "../shared/markdown-extensions";
 import { MAX_ANNOTATABLE_FILE_BYTES } from "@plannotator/core/annotatable";
 import { NO_BROWSER } from "../../tests/helpers/no-browser";
 
@@ -137,7 +137,7 @@ describe("/api/doc and the file browser", () => {
 });
 
 describe("CLI target resolution", () => {
-  test("a listed file resolves; an unlisted one does not; .env never does", async () => {
+  test("a listed file resolves; an unlisted one does not; codeExtensions never registers .env", async () => {
     writeConfig([".cs", ".env"]);
     writeFileSync(join(dir, "A.cs"), CS);
     writeFileSync(join(dir, "run.sh"), "echo\n");
@@ -146,6 +146,10 @@ describe("CLI target resolution", () => {
       resolveAnnotateTarget({ rawFilePath, projectRoot: dir, noJina: true, renderMarkdown: false, log: () => {} });
     expect((await resolve("A.cs")).ok).toBe(true);
     expect((await resolve("run.sh")).ok).toBe(false);
-    expect((await resolve(".env")).ok).toBe(false);
+    // Upstream (after 0.28.61) opens a .env the person names explicitly, with no
+    // history kept. That is upstream's rule, not ours: the fork's guarantee is
+    // only that listing ".env" in codeExtensions never registers it.
+    expect((await resolve(".env")).ok).toBe(true);
+    expect(getCodeExtensions({ codeExtensions: [".cs", ".env"] } as Parameters<typeof getCodeExtensions>[0])).toEqual([".cs"]);
   });
 });
