@@ -17,6 +17,7 @@ import {
   aliveArgv,
   CLAIM_EXIT,
   claimArgv,
+  cliArgvFor,
   cleanupArgv,
   DEBUG_LOG_MAX_BYTES,
   debugAppendArgv,
@@ -32,10 +33,35 @@ import {
   stopArgv,
   waitArgv,
 } from './launch'
+import { gitBashShell } from './git-bash'
 import { encodePowerShell, powerShellScript, powerShellShell } from './powershell'
 import { POSIX_SHELL, resolveShell, shellArgv, useShell, type ShellHost } from './shell'
 
 describe('the PowerShell shell, on any host', () => {
+  test("a typed Windows path with an apostrophe reaches the CLI whole, through PowerShell and through Git Bash", () => {
+    const path = "C:\\Users\\Administrator\\O'Brien [x]\\{a,b}\\plan.md"
+    const dir = 'C:\\Users\\Administrator\\.plannotator\\claude-code-mod\\s\\1'
+    for (const shell of [powerShellShell('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'), gitBashShell('C:\\Program Files\\Git\\bin\\bash.exe')]) {
+      useShell(shell)
+      try {
+        // Bare, the apostrophe opens nothing; quoted, the space and brackets stay too.
+        expect(cliArgvFor('annotate', "C:\\Users\\Administrator\\O'Brien\\plan.md --gate")).toEqual(['plannotator', 'annotate', "C:\\Users\\Administrator\\O'Brien\\plan.md", '--gate'])
+        const cli = cliArgvFor('annotate', `"${path}" --gate`)
+        expect(cli).toEqual(['plannotator', 'annotate', path, '--gate'])
+        const argv = launchArgv(dir, cli)
+        if (shell.name === 'sh') expect(argv.slice(-4)).toEqual(cli)
+        else {
+          // PowerShell reads each argument back from its own base64, so no quote in it is ever PowerShell syntax.
+          const script = Buffer.from(argv.at(-1)!, 'base64').toString('utf16le')
+          const encoded = [...script.matchAll(/\(Read-Argument '([^']*)'\)/g)].map((m) => Buffer.from(m[1]!, 'base64').toString('utf16le'))
+          expect(encoded).toEqual([dir, ...cli])
+        }
+      } finally {
+        useShell(POSIX_SHELL)
+      }
+    }
+  })
+
   test('-EncodedCommand is UTF-16LE base64, non-ASCII and surrogate pairs included', () => {
     for (const text of ['', 'a', 'ab', 'abc', "Write-Output 'é ✓ 😀'", 'C:\\Users\\Zoë\\repo']) {
       expect(encodePowerShell(text)).toBe(Buffer.from(text, 'utf16le').toString('base64'))
@@ -332,14 +358,14 @@ describe.skipIf(!POWERSHELL || !existsSync(POWERSHELL))('the PowerShell twins of
     mkdirSync(dir)
     const handover = (from: string, to: string) => `${JSON.stringify({ type: 'continued-in', sessionId: from, continuedInSessionId: to })}\n`
     writeFileSync(join(dir, 's1.jsonl'), `{"type":"user","sessionId":"s1"}\n${handover('s1', 's2')}{"type":"custom-title","customTitle":"T"}\n`)
-    // A real turn after the record: the person went back to that session.
-    writeFileSync(join(dir, 's3.jsonl'), `${handover('s3', 's2')}{"type":"assistant","sessionId":"s3"}\n`)
+    // A real turn after the record does not undo it.
+    writeFileSync(join(dir, 's3.jsonl'), `${handover('s3', 's5')}{"type":"assistant","sessionId":"s3"}\n`)
     writeFileSync(join(dir, 's2.jsonl'), '{"type":"user","sessionId":"s2"}\n')
     writeFileSync(join(dir, 'notes.txt'), handover('s4', 's2'))
-    const result = run(shellArgv('transcript-continued-in', TRANSCRIPT_CONTINUED_IN_SCRIPT, 'sh', [dir, '4096']))
+    const result = run(shellArgv('transcript-continued-in', TRANSCRIPT_CONTINUED_IN_SCRIPT, 'sh', [dir, '4096', '50']))
     expect(result.code).toBe(0)
-    expect(transcriptHandoversOf(result.out)).toEqual([{ from: 's1', to: 's2' }])
-    expect(run(shellArgv('transcript-continued-in', TRANSCRIPT_CONTINUED_IN_SCRIPT, 'sh', [join(scratch(), 'missing'), '4096']))).toMatchObject({ code: 0, out: '' })
+    expect(transcriptHandoversOf(result.out).sort((a, b) => a.from.localeCompare(b.from))).toEqual([{ from: 's1', to: 's2' }, { from: 's3', to: 's5' }])
+    expect(run(shellArgv('transcript-continued-in', TRANSCRIPT_CONTINUED_IN_SCRIPT, 'sh', [join(scratch(), 'missing'), '4096', '50']))).toMatchObject({ code: 0, out: '' })
   })
 
   test('the project folder: absolute, relative or missing, as a path Windows opens', () => {

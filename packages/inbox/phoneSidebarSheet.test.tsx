@@ -207,6 +207,13 @@ test.skipIf(!hasDom)('"Showing only" names the project in full, Clear goes back 
   draw({ machineId: MINI, machines });
   expect(one('[data-sheet-showing]')!.getAttribute('data-sheet-showing')).toBe('machine');
   expect(one('[data-sheet-showing] bdi')?.textContent).toBe('Studio Mac mini');
+  // So does an agent (its row's name), and its Clear is the same Clear.
+  draw({ agentFilter: { id: 'ses_a', name: 'Invoice retries' }, onInbox: () => void cleared++ });
+  expect(one('[data-sheet-showing]')!.getAttribute('data-sheet-showing')).toBe('agent');
+  expect(one('[data-sheet-showing] bdi')?.textContent).toBe('Invoice retries');
+  expect(one('[data-inbox-nav]')!.getAttribute('aria-current')).toBeNull();
+  click(one('[data-sheet-clear]')!);
+  expect(cleared).toBe(2);
   draw({ page: 'settings', projectId: 'prj_b' });
   expect(one('[data-sheet-showing]')).toBeNull();
 });
@@ -232,11 +239,10 @@ test.skipIf(!hasDom)('off a phone the sidebar is as it was: the places above the
   // Search and New message lead the sidebar, as before.
   expect(one('[data-open-search]')).not.toBeNull();
   expect(one('[data-open-compose]')).not.toBeNull();
-  // The sections are the scroll's own children: no block around them, no row around Starred's heading.
-  expect(header('pinned').parentElement).toBe(scroll);
-  expect(one('.ib-pins')!.parentElement).toBe(scroll);
-  expect(one('.ib-projs')!.parentElement).toBe(scroll);
-  expect(document.querySelectorAll('[data-section-total], [data-sheet-showing], [data-sheet-close], .ib-sheet-sec, .ib-pin-sub')).toHaveLength(0);
+  // No counts beside the headings, no "Showing only", no close button, no words under a starred row. (Each section is a
+  // block with its heading in a row of its own at both widths, so the headings stick: sidebarStickyHeadings.test.tsx.)
+  expect(scroll.contains(header('pinned'))).toBe(true);
+  expect(document.querySelectorAll('[data-section-total], [data-sheet-showing], [data-sheet-close], .ib-pin-sub')).toHaveLength(0);
   // Feedback is its own row above Settings, not in Settings' row.
   expect(feedbackRows(one('.ib-setrow')!)).toHaveLength(0);
   expect(feedbackRows(one('.ib-side-foot')!)).toHaveLength(1);

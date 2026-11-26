@@ -172,7 +172,7 @@ export function SendToAnotherSession({
                     void move();
                   }}
                 />
-                <HostMark host={session.host} />
+                <HostMark host={session.host} agent={session.session} />
                 {session.label ? (
                   // A named session (issue #2450): its label on top, cut with "…" (the whole of it on hover), the agent under it.
                   <span className="ib-opt-txt">
@@ -181,7 +181,8 @@ export function SendToAnotherSession({
                       <bdi>{session.label}</bdi>
                     </span>
                     <span className="ib-d">
-                      {hostLabel(session.host)} · {startedLine(session)} · {busyWord(session)}
+                      {hostLabel(session.host)} · {startedLine(session)}
+                      {busyWord(session) && ` · ${busyWord(session)}`}
                     </span>
                   </span>
                 ) : (
@@ -189,7 +190,7 @@ export function SendToAnotherSession({
                     <span className="ib-t">
                       {hostLabel(session.host)} · {startedLine(session)}
                     </span>
-                    <span className="ib-d">{busyWord(session)}</span>
+                    {busyWord(session) && <span className="ib-d">{busyWord(session)}</span>}
                   </span>
                 )}
               </label>

@@ -8,6 +8,7 @@ import {
   cleanPastedPath,
   cloneAt,
   folderBrowserView,
+  folderChild,
   folderRefusalWords,
   homeRelative,
   needsNameRead,
@@ -219,6 +220,7 @@ export function HomeFolderBrowser({
   const { parent, tail } = splitFolderPath(shown);
   const asleep = machine.asleep === true;
   const drives = machine.drives ?? [];
+  const shortcuts = drives.filter((drive) => drive.shortcut !== false);
   // Which place the path is in: a drive, else home (a full path elsewhere: none of them).
   const here = placeOf(shown, drives);
   const atHome = shown.startsWith('~');
@@ -232,7 +234,7 @@ export function HomeFolderBrowser({
   const read = useFolderRead(refused || quietHere ? null : parent, machine.id, asleep, retry);
   const ok = read && 'answer' in read ? read.answer : null;
   // A name typed that is none of the folders read: the full path is read too (a file? a folder that can't be opened?).
-  const nameRead = useFolderRead(needsNameRead(ok, tail) ? `${parent === '~' ? '~' : parent === '/' ? '' : parent}/${tail}` : null, machine.id, asleep, retry);
+  const nameRead = useFolderRead(needsNameRead(ok, tail) ? folderChild(parent, tail) : null, machine.id, asleep, retry);
   const slow = quietHere || (!!read && 'error' in read && read.code === 'folder_slow');
   // Remember which drive didn't answer, and forget it once one of its folders is read.
   useEffect(() => {
@@ -269,7 +271,7 @@ export function HomeFolderBrowser({
     observer.observe(row);
     return () => observer.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drives.length]);
+  }, [shortcuts.length]);
   const tryAgain = () => {
     if (here) quietDrives.delete(quietKey(machine.id, here.path));
     setRetry((n) => n + 1);
@@ -279,10 +281,12 @@ export function HomeFolderBrowser({
   // "Choose in Finder…": waiting on the dialog on this computer.
   const [finding, setFinding] = useState(false);
   const okName = nameRead && 'answer' in nameRead ? nameRead.answer : null;
+  // A name the machine won't offer (Windows hides AppData by its mark, not a dot): its words, not a blank.
+  const nameRefused = nameRead && 'error' in nameRead && (nameRead.code === 'folder_hidden' || nameRead.code === 'folder_system') ? nameRead.error : null;
   const target = useCloneTarget(clone ? cloneAt(shown, ok, okName) : null, clone?.url ?? null, machine.id, asleep);
   const view = asleep
     ? { note: null, rows: [] as FolderRow[], after: null }
-    : folderBrowserView({ typed: shown, read: ok, nameRead: okName, error: quietHere ? `${here!.name} isn't responding.` : read && 'error' in read ? read.error : null, clone: clone ? { repo: clone.repo, target } : null });
+    : folderBrowserView({ typed: shown, read: ok, nameRead: okName, nameRefused, error: quietHere ? `${here!.name} isn't responding.` : read && 'error' in read ? read.error : null, clone: clone ? { repo: clone.repo, target } : null });
   const rows = view.rows;
   const rowsKey = rows.map((row) => `${row.kind}>${row.path}`).join('\n');
 
@@ -388,15 +392,15 @@ export function HomeFolderBrowser({
       () => setFinding(false),
     );
   };
-  const placesRow = (drives.length > 0 || machine.finder === true) && !clone && (
+  const placesRow = (shortcuts.length > 0 || machine.finder === true) && !clone && (
     <div className="ib-hfb-places" data-home-folders-places="" ref={placesRef} onScroll={measurePlaces} data-more-before={more.before ? '' : undefined} data-more-after={more.after ? '' : undefined}>
-      {drives.length > 0 && (
+      {shortcuts.length > 0 && (
         <div className="ib-seg ib-seg-sm" role="radiogroup" aria-label="Places">
           <button type="button" className="ib-seg-o" role="radio" aria-checked={atHome} data-on={atHome ? '' : undefined} onClick={() => goTo(HOME_FOLDER_START)} data-home-folders-place="home">
             <Icon name="folder" size={14} />
             Home
           </button>
-          {drives.map((drive) => {
+          {shortcuts.map((drive) => {
             const on = here?.path === drive.path;
             const quiet = quietDrives.has(quietKey(machine.id, drive.path));
             return (

@@ -12,7 +12,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import type { InboxListRow, InboxListSection } from '@plannotator/core/inbox-types';
 import { idsIn, InboxApiError, inboxApi, type MachineView, type OutboxView } from './api';
 import { inboxUrl, isContested, machineOf, rememberMachine, resetMachineRoutes, setSelfMachine } from './inboxUrl';
-import { filterMachineRows, machineCounts, machineProjectNames, machinesModel, outboxLine, rowSnoozes, threadAwayLine, threadOutbox, machineNotice, snoozeBlockedBy, awayLine } from './machines';
+import { pinEnds, sameMachinePins } from './pins';
+import { filterMachineRows, machineCounts, machineProjectNames, machinesModel, machineTakes, outboxLine, rowSnoozes, threadAwayLine, threadOutbox, machineNotice, snoozeBlockedBy, awayLine } from './machines';
 
 const SELF = `ibx_01K${'0'.repeat(22)}S`;
 const MAC = `ibx_01K${'0'.repeat(22)}M`;
@@ -112,6 +113,29 @@ describe('linked', () => {
     expect(rowSnoozes(row('mini', 'waiting', MINI), keeps)).toBe(false);
     expect(rowSnoozes(row('mini', 'waiting', MINI), model)).toBe(false);
     expect(rowSnoozes(row('own', 'waiting'), model)).toBe(true);
+  });
+});
+
+describe('marks on a linked machine (approval "inbox-linked-marks")', () => {
+  test("Star is offered on this machine's rows, and on a linked machine's only when its list says it takes stars", () => {
+    const model = machinesModel([machine(SELF, 'Studio', 'online'), machine(MAC, 'MacBook', 'online', { marks: ['star'] }), machine(MINI, 'Mini', 'online')]);
+    expect(machineTakes(row('own', 'waiting'), model, 'star')).toBe(true);
+    expect(machineTakes(row('own', 'waiting', SELF), model, 'star')).toBe(true);
+    expect(machineTakes(row('mac', 'waiting', MAC), model, 'star')).toBe(true);
+    // Mini runs an Inbox from before marks: its list names none.
+    expect(machineTakes(row('mini', 'waiting', MINI), model, 'star')).toBe(false);
+  });
+
+  test("a move and an Undo stay among one machine's stars, whose ends stop a move", () => {
+    const pins = [row('a', 'waiting', SELF), row('b', 'waiting', SELF), row('c', 'waiting', MAC), row('d', 'waiting', MAC)];
+    expect(sameMachinePins(pins, pins[2]!).map((p) => p.thread_id)).toEqual(['c', 'd']);
+    expect(sameMachinePins(pins, pins[0]!).map((p) => p.thread_id)).toEqual(['a', 'b']);
+    expect([0, 1, 2, 3].map((i) => pinEnds(pins, i))).toEqual([
+      { first: true, last: false },
+      { first: false, last: true },
+      { first: true, last: false },
+      { first: false, last: true },
+    ]);
   });
 });
 
@@ -245,6 +269,35 @@ describe("thread ids: a linked machine never takes over this machine's", () => {
     expect(machineOf(PINNED)).toBeNull();
   });
 
+  test("a star, its order and its Undo go to the machine that owns the thread, keyed; this machine's stay here", async () => {
+    await withFetch(() => json(listOf([ROW(LOCAL), ROW(REMOTE, MAC)])), () => inboxApi.list());
+    const bodies: Record<string, unknown>[] = [];
+    const realFetch = globalThis.fetch;
+    const asked: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      asked.push(String(input));
+      bodies.push(JSON.parse(String(init?.body ?? '{}')));
+      return json({ pins: [] });
+    }) as unknown as typeof fetch;
+    try {
+      await inboxApi.pin(REMOTE, true);
+      await inboxApi.pinOrder([REMOTE]);
+      await inboxApi.pinRestore({ thread_id: REMOTE, index: 0, pinned_at: '2026-11-12T10:00:00.000Z' });
+      await inboxApi.pin(LOCAL, true);
+      await inboxApi.pinOrder([LOCAL]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(asked).toEqual([`/api/inbox/m/${MAC}/threads/${REMOTE}/pin`, `/api/inbox/m/${MAC}/pins`, `/api/inbox/m/${MAC}/pins`, `/api/inbox/threads/${LOCAL}/pin`, '/api/inbox/pins']);
+    expect(bodies.slice(0, 3).every((body) => typeof body.idempotency_key === 'string')).toBe(true);
+    expect(bodies.slice(3).some((body) => 'idempotency_key' in body)).toBe(false);
+  });
+
+  test("another machine's starred row teaches its owner, even when no section lists it (archived there)", async () => {
+    await withFetch(() => json({ ...listOf([ROW(LOCAL)]), pins: [ROW(REMOTE, MAC)] }), () => inboxApi.list());
+    expect(machineOf(REMOTE)).toBe(MAC);
+  });
+
   test('a peer event naming a local message id, then Send now from the row: it goes to this Inbox', async () => {
     const MESSAGE = 'msg_01KLOCALDELIVERY000000001';
     // The list row carries its delivery's message id: local, though its thread was never opened here.
@@ -301,6 +354,33 @@ describe("thread ids: a linked machine never takes over this machine's", () => {
       expect((refused as InboxApiError).code).toBe('machine_conflict');
     });
   }
+
+  test("pinned artifacts: the reads ask every machine; a far pin's and a far Wall tile's thread, message and file go to its machine; a pin goes to the thread's machine", async () => {
+    const FAR_THREAD = 'msg_01KREMOTE00000000000000T';
+    const FAR_FILE = 'att_01KREMOTE00000000000000F';
+    const FAR_PIN_FILE = 'att_01KREMOTE00000000000000P';
+    const LOCAL_FILE = 'att_01KLOCAL000000000000000F';
+    const row = (thread: string, file: string, machine?: string) => ({ key: file, thread_id: thread, message_id: thread, project: { id: REMOTE_PROJECT }, attachment: { id: file }, ...(machine ? { machine } : {}) });
+    const asked = await withFetch(
+      (url) => json(url.includes('/artifact-pins') ? { pins: [{ key: FAR_PIN_FILE, thread_id: FAR_THREAD, pinned_at: '2026-11-20T10:00:00.000Z', machine: MAC }] } : { artifacts: [row(FAR_THREAD, FAR_FILE, MAC), row(LOCAL, LOCAL_FILE)], next_cursor: null, total: 2 }),
+      async () => {
+        await inboxApi.artifactPins();
+        await inboxApi.artifacts({ pinned: true });
+      },
+    );
+    expect(asked.map((url) => new URL(url, 'http://x').searchParams.get('machines'))).toEqual(['1', '1']);
+    for (const id of [FAR_THREAD, FAR_FILE, FAR_PIN_FILE]) expect(machineOf(id)).toBe(MAC);
+    expect(machineOf(LOCAL_FILE)).toBeNull();
+    expect(machineOf(LOCAL)).toBeNull();
+    const posts = await withFetch(
+      () => json({ pins: [] }),
+      async () => {
+        await inboxApi.setArtifactPinned(FAR_THREAD, FAR_FILE, true);
+        await inboxApi.setArtifactPinned(LOCAL, LOCAL_FILE, true);
+      },
+    );
+    expect(posts).toEqual([`/api/inbox/m/${MAC}/artifact-pins`, '/api/inbox/artifact-pins']);
+  });
 
   test('a forwarded answer teaches only its routed id fields, never any string under a key ending in _id', () => {
     const ids = idsIn({

@@ -1,6 +1,7 @@
 import type { InboxReplyDraftRow } from '@plannotator/core/inbox-types';
 import type { DraftView } from '../api';
-import { agentName, shortTime, whenTime } from '../format';
+import { shortTime, whenTime } from '../format';
+import { rowAgentName, rowWho } from '../scriptAuthor';
 import { AuthorMark, HostMark, Icon } from '../icons';
 import { DraftLabel, rowUnsent, unsentWords } from '../components/DraftLabel';
 import { Tip } from '../components/Tip';
@@ -65,11 +66,11 @@ export function DraftsPage({
                     aria-label={`Open thread: ${subject}. Draft: ${unsentWords(rowUnsent(unsent), false)}.${unsent.reply_at ? ` Saved ${whenTime(unsent.reply_at)}` : ''}`}
                   >
                     <span className="ib-draft-mk">
-                      <AuthorMark author={row.author} big />
+                      <AuthorMark author={rowWho(row, row.author)} big />
                     </span>
                     <span className="ib-draft-t">
                       <span className="ib-draft-to" dir="auto">
-                        Reply to <b>{agentName(row.author)}</b> in <bdi>{row.project.name}</bdi>
+                        Reply to <b>{rowAgentName(row, row.author)}</b> in <bdi>{row.project.name}</bdi>
                       </span>
                       <span className="ib-draft-s" dir="auto">
                         {subject}
@@ -101,7 +102,7 @@ export function DraftsPage({
           return (
             <div className="ib-draft" role="listitem" key={draft.id} data-draft-id={draft.id} data-draft-status={draft.status}>
               <button type="button" className="ib-draft-open" onClick={(event) => onOpen(draft, event.currentTarget)} aria-label={`Open draft: ${subject}. ${draftChip(draft)}. Saved ${whenTime(draft.updated_at)}`}>
-                <span className="ib-draft-mk">{draft.to ? <HostMark host={draft.to.host} big /> : <Icon name="doc" size={17} />}</span>
+                <span className="ib-draft-mk">{draft.to ? <HostMark host={draft.to.host} big agent={draft.to.session} /> : <Icon name="doc" size={17} />}</span>
                 <span className="ib-draft-t">
                   <span className="ib-draft-to" dir="auto">
                     {draft.to ? (

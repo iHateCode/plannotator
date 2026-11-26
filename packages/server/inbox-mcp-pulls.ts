@@ -38,10 +38,13 @@ import {
   INBOX_THREAD_PULLS_REMOVE_DESCRIPTION,
 } from "@plannotator/shared/inbox/connection";
 import { InboxError } from "@plannotator/shared/inbox/schema";
+import { shipStopLine } from "@plannotator/core/inbox-pull-handoff";
+import type { InboxShipStep, InboxShipStepResult } from "./inbox-ship-watch";
 import type { InboxStore, InboxThreadPullsChange } from "@plannotator/shared/inbox/store";
-import { shortTime } from "./inbox-mcp-read";
+import { sessionWho, shortTime, type SessionNameOf } from "./inbox-mcp-read";
 import { guarded, okComplete } from "./inbox-mcp-result";
 import { noteSessionRead } from "./inbox-session-reads";
+import { parseProjectPullRefs, type ProjectHostOf } from "./inbox-thread-pulls";
 
 /** What a change by an agent outside the thread answers: nothing is written. */
 export const INBOX_NOT_IN_THREAD_TEXT = "Only the person or an agent in this thread can change its PRs. Send in the thread first, or ask the person.";
@@ -60,6 +63,15 @@ export interface InboxPullsMcpContext {
   /** The state reader (packages/server/inbox-thread-pulls.ts). Absent: states as stored, no read. */
   pulls?: InboxPullsMcpLive;
   now?: () => number;
+  sessionName?: SessionNameOf;
+  /** For a short `group/project!45` (`parseProjectPullRefs`). Absent: gitlab.com. */
+  projectHost?: ProjectHostOf;
+  /**
+   * Ship (inbox-ship-watch.ts): a step the shipping agent logs; `{ other }` when the calling session (`agent_session`)
+   * is not the one shipping it; `{ stopped }` when that session's ship of the thread was stopped (it reads the stop
+   * line); null when the thread ships nothing. Absent: no Ship.
+   */
+  shipStep?: (threadId: string, step: InboxShipStep, session: string | null) => InboxShipStepResult;
 }
 
 /** The agent a call's filled fields name. */
@@ -71,7 +83,15 @@ export function pullsActor(input: { agent_session?: string; agent_host?: string;
 
 /** A list of refs read, or a validation_error naming the field (nothing is changed). */
 export function checkPullRefs(values: unknown, field: string): InboxThreadPullRef[] {
-  const parsed = parseInboxThreadPullRefs(values, field);
+  return checkedRefs(parseInboxThreadPullRefs(values, field), field);
+}
+
+/** `checkPullRefs` in a thread's project, where a short `group/project!45` is on the project's own GitLab host. */
+export async function checkProjectPullRefs(context: Pick<InboxPullsMcpContext, "projectHost">, values: unknown, field: string, projectId: string, onThread?: (key: string) => boolean): Promise<InboxThreadPullRef[]> {
+  return checkedRefs(await parseProjectPullRefs(values, field, projectId, context.projectHost, onThread), field);
+}
+
+function checkedRefs(parsed: ReturnType<typeof parseInboxThreadPullRefs>, field: string): InboxThreadPullRef[] {
   if ("error" in parsed) throw new InboxError("validation_error", parsed.error, { field: parsed.field });
   if (parsed.refs.length > INBOX_THREAD_PULLS_MAX) {
     throw new InboxError("validation_error", `${field}: at most ${INBOX_THREAD_PULLS_MAX} PRs (this list has ${parsed.refs.length}); nothing was changed.`, { field });
@@ -79,10 +99,10 @@ export function checkPullRefs(values: unknown, field: string): InboxThreadPullRe
   return parsed.refs;
 }
 
-function who(actor: InboxThreadPullActor, reader: string | null, at: string, withTime: boolean): string {
+function who(actor: InboxThreadPullActor, reader: string | null, at: string, withTime: boolean, names?: SessionNameOf): string {
   if (actor.kind === "person") return `the person ${shortTime(at)}`;
   if (actor.session === reader) return "you";
-  return `${inboxAgentName({ kind: "agent", host: actor.host, name: actor.name })} (${actor.session})${withTime ? ` ${shortTime(at)}` : ""}`;
+  return `${sessionWho(inboxAgentName({ kind: "agent", host: actor.host, name: actor.name }), actor.session, names?.(actor.session))}${withTime ? ` ${shortTime(at)}` : ""}`;
 }
 
 function stateWords(pull: InboxThreadPull, live: InboxPullsMcpContext["pulls"]): string {
@@ -104,8 +124,8 @@ export function threadPullsText(context: InboxPullsMcpContext, threadId: string,
   const removed = store.threadPullsRemoved(threadId, new Date(now - INBOX_THREAD_PULLS_REMOVED_MS).toISOString());
   if (live.length === 0 && removed.length === 0) return [];
   const out = [live.length > 0 ? `PRs (${live.length}):` : "PRs: none on this thread now."];
-  for (const pull of live) out.push(`- ${inboxThreadPullText(pull)} ${stateWords(pull, context.pulls)} · added by ${who(pull.added_by, reader, pull.added_at, false)}`);
-  for (const pull of removed) out.push(`Removed by ${who(pull.removed_by!, reader, pull.removed_at!, false)}: ${inboxThreadPullText(pull)}`);
+  for (const pull of live) out.push(`- ${inboxThreadPullText(pull)} ${stateWords(pull, context.pulls)} · added by ${who(pull.added_by, reader, pull.added_at, false, context.sessionName)}`);
+  for (const pull of removed) out.push(`Removed by ${who(pull.removed_by!, reader, pull.removed_at!, false, context.sessionName)}: ${inboxThreadPullText(pull)}`);
   return out;
 }
 
@@ -170,6 +190,16 @@ export function registerInboxThreadPullsTool(server: McpServer, context: InboxPu
           thread_id: z.string().describe("Thread or message id."),
           add: z.array(z.string()).optional().describe(INBOX_THREAD_PULLS_ADD_DESCRIPTION),
           remove: z.array(z.string()).optional().describe(INBOX_THREAD_PULLS_REMOVE_DESCRIPTION),
+          // No words on it: every agent carries this schema, and only Ship (started from the window) uses it; the
+          // ship instruction and `--help` (SHIP_HELP_LINE) teach it.
+          ship: z
+            .object({
+              kind: z.enum(["step", "stuck", "merged"]),
+              text: z.string(),
+              sha: z.string().optional(),
+            })
+            .strict()
+            .optional(),
           project_path: z.string().optional(),
           agent_session: z.string().optional(),
           agent_name: z.string().optional(),
@@ -180,12 +210,13 @@ export function registerInboxThreadPullsTool(server: McpServer, context: InboxPu
     },
     async (input) =>
       guarded(async () => {
-        const root = store.message(input.thread_id?.trim() ?? "")?.thread_id;
-        if (!root) throw new InboxError("thread_not_found", `No thread or message ${input.thread_id}.`, { field: "thread_id" });
+        const named = store.message(input.thread_id?.trim() ?? "");
+        const root = named?.thread_id;
+        if (!named || !root) throw new InboxError("thread_not_found", `No thread or message ${input.thread_id}.`, { field: "thread_id" });
         // Every ref is read before anything is written: one bad ref changes nothing.
-        const add = input.add ? checkPullRefs(input.add, "add") : [];
+        const add = input.add ? await checkProjectPullRefs(context, input.add, "add", named.project_id) : [];
         const all = input.remove?.length === 1 && input.remove[0]!.trim().toLowerCase() === "all";
-        const remove = all ? "all" : input.remove ? checkPullRefs(input.remove, "remove") : [];
+        const remove = all ? "all" : input.remove ? await checkProjectPullRefs(context, input.remove, "remove", named.project_id, (key) => store.threadPulls(root).some((pull) => pull.pull === key)) : [];
         const reader = input.agent_session?.trim() || null;
         let changed = "";
         let change: InboxThreadPullsChange | null = null;
@@ -193,10 +224,21 @@ export function registerInboxThreadPullsTool(server: McpServer, context: InboxPu
           change = await changePullsAsAgent(context, { thread_id: root, add, remove, actor: pullsActor(input) });
           changed = pullsChangeText(change);
         }
+        // Ship: the shipping agent's step, in the ship log (nothing when this thread ships nothing, or another session ships it).
+        const shipped = input.ship && context.shipStep ? context.shipStep(root, { kind: input.ship.kind, text: input.ship.text, sha: input.ship.sha ?? null }, reader) : null;
+        const logged = !input.ship
+          ? ""
+          : shipped && "ship" in shipped
+            ? ` Logged in the ship log of ${shipped.ship.url}.`
+            : shipped && "stopped" in shipped
+              ? ` ${shipStopLine(shipped.stopped)}`
+              : shipped
+                ? " Another session is shipping this pull request; nothing was logged."
+                : " Nothing is shipping in this thread; nothing was logged.";
         // The session has now seen the thread's PRs: the next wake says only what the person changed after this.
         noteSessionRead(store, reader, root, context.now?.() ?? Date.now());
         const lines = threadPullsText(context, root, reader);
-        const head = `Thread ${root}${changed ? `: ${changed}` : ""}${change ? " Nothing was sent to the person." : ""}`;
+        const head = `Thread ${root}${changed ? `: ${changed}` : ""}${change ? " Nothing was sent to the person." : ""}${logged}`;
         return okComplete([head, ...(lines.length > 0 ? lines : ["No PRs on this thread."])].join("\n"), {
           thread_id: root,
           ...(change ? { changed: change.added.length + change.removed.length > 0 } : {}),

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { INBOX_HOST_NAMES, type InboxThread } from '@plannotator/core/inbox-types';
 import { InboxApiError, inboxApi, type LiveSession, type LiveSessionsModel } from '../api';
+import { useAgentNames, withGivenLabels } from '../agents/agentNames';
 import { whenTime, tildePath } from '../format';
 import { HostMark, Icon } from '../icons';
 import { INBOX_MESSAGE_SKILL_AUDIENCE, inboxSkillsBlock, withSkillsBlock } from '../skills';
@@ -9,6 +10,8 @@ import { VoiceFootRow } from './VoiceMic';
 import { usePhone } from '../phone';
 import { useVoiceSession } from '../voice';
 import { newUuid } from '../uuid';
+import { useKeptState } from '../data/keptState';
+import { pollWhileShown } from '../data/shownPoll';
 
 /**
  * New message (record 5.x, PLAN step 8; owner Q4: "just another button next
@@ -56,13 +59,15 @@ export type NewMessageMode = { kind: 'pick' } | { kind: 'none' } | { kind: 'comp
  * The project's live sessions, read when the thread opens, every few seconds
  * while it stays open, and on demand. With `asker` (the session that asked,
  * for a host whose sessions poll), also whether that session is still there.
+ * Not while the tab is hidden or the pane `parked` (data/shownPoll.ts): read once
+ * the moment it shows again. An answer the same as the held one draws nothing.
  */
-export function useLiveSessions(threadId: string, asker: string | null = null, enabled = true, refreshMs = REFRESH_MS) {
-  const [model, setModel] = useState<LiveSessionsModel | null>(null);
+export function useLiveSessions(threadId: string, asker: string | null = null, enabled = true, refreshMs = REFRESH_MS, parked = false) {
+  const [model, keepModel, setModel] = useKeptState<LiveSessionsModel | null>(null);
   const load = useCallback(async (): Promise<LiveSessionsModel | null> => {
     try {
       const next = await inboxApi.sessions(threadId, asker);
-      setModel(next);
+      keepModel(next);
       return next;
     } catch {
       return null;
@@ -70,13 +75,20 @@ export function useLiveSessions(threadId: string, asker: string | null = null, e
   }, [threadId, asker]);
   useEffect(() => {
     setModel(null);
-    // `enabled` false: nothing to watch (compose's "Not delivered" asks only while a message waits).
-    if (!enabled) return;
-    void load();
-    const timer = setInterval(() => void load(), refreshMs);
-    return () => clearInterval(timer);
   }, [load, enabled, refreshMs]);
-  return { model, load };
+  useEffect(() => {
+    // `enabled` false: nothing to watch (compose's "Not delivered" asks only while a message waits).
+    if (!enabled || parked) return;
+    return pollWhileShown(() => void load(), refreshMs);
+  }, [load, enabled, refreshMs, parked]);
+  // A session the person named (Rename… in the sidebar) reads by that name; only its id is ever sent.
+  const names = useAgentNames();
+  const named = useMemo(() => {
+    if (!model) return model;
+    const sessions = withGivenLabels(model.sessions, names);
+    return sessions === model.sessions ? model : { ...model, sessions: [...sessions] };
+  }, [model, names]);
+  return { model: named, load };
 }
 
 export function NewMessageButton({ live, mode, onClick }: { live: LiveSessionsModel | null; mode: NewMessageMode; onClick: () => void }) {
@@ -226,7 +238,7 @@ export function NewMessagePopover({
             onFocus={() => setActive(index)}
             onClick={() => onPick(session)}
           >
-            <HostMark host={session.host} />
+            <HostMark host={session.host} agent={session.session} />
             <span>
               <span className="ib-t">Started {whenTime(session.started_at)}</span>
               <span className="ib-d">{sessionWords(session)}</span>
@@ -307,7 +319,8 @@ export function NewMessageComposer({
     <>
       <div className="ib-reply-l" data-new-message-to={target.session}>
         New message to {name} in {thread.project.name}{' '}
-        <span className="ib-mut">(live session, {target.busy ? 'working' : 'idle'})</span>
+        {/* A host that reports nothing about its turns (busy null) is never called idle. */}
+        <span className="ib-mut">(live session{target.busy === true ? ', working' : target.busy === false ? ', idle' : ''})</span>
       </div>
       <div className="ib-rbox">
         <InboxComposerField

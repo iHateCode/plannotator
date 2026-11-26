@@ -8,7 +8,7 @@
  * never see it. No limit on pins; an archived thread stays pinned.
  */
 
-import { INBOX_SECTIONS, inboxRowArchived, type InboxListRow } from '@plannotator/core/inbox-types';
+import { INBOX_SECTIONS, inboxRowArchived, type InboxListRow, type InboxSectionId } from '@plannotator/core/inbox-types';
 import { waitCount } from './format';
 import { threadChipName } from './threadChip';
 
@@ -42,12 +42,24 @@ export function pinnedState(row: InboxListRow): PinnedState {
     case 'new':
       // Agent news the person has not looked at gets the dot; a row in New only for their own draft does not.
       return row.unseen > 0 ? { kind: 'new', words: 'New', n: 0, calm: false } : { kind: 'quiet', words: 'Draft', n: 0, calm: true };
+    case 'tagged':
+      // Only a Spaces server places it: the dot while the tag is news, else the group's name; never calm, it waits on the person.
+      return row.unseen > 0 ? { kind: 'new', words: 'New', n: 0, calm: false } : { kind: 'quiet', words: sectionLabel('tagged'), n: 0, calm: false };
     case 'sent':
       return { kind: 'sent', words: 'Sent', n: 0, calm: true };
-    default:
-      return { kind: 'quiet', words: (row.read_at ?? null) !== null ? 'Read' : 'Quiet', n: 0, calm: true };
+    case 'quiet':
+      return quietState(row);
+    default: {
+      // A section this code does not know is a type error; at run time it reads as Quiet.
+      const unknown: never = row.section;
+      void unknown;
+      return quietState(row);
+    }
   }
 }
+
+const quietState = (row: InboxListRow): PinnedState => ({ kind: 'quiet', words: (row.read_at ?? null) !== null ? 'Read' : 'Quiet', n: 0, calm: true });
+const sectionLabel = (id: InboxSectionId): string => INBOX_SECTIONS.find((section) => section.id === id)?.label ?? id;
 
 /**
  * What a pinned row calls its thread: the thread's name when it has one (by the
@@ -80,6 +92,20 @@ export function movePin(order: readonly string[], threadId: string, by: -1 | 1):
   next[at] = next[to]!;
   next[to] = threadId;
   return next;
+}
+
+/**
+ * The stars one machine keeps, in its order: those of the machine `row` is on. The merged list carries every linked
+ * machine's after this one's (approval "inbox-linked-marks"), and each machine orders and restores only its own.
+ */
+export function sameMachinePins(pins: readonly InboxListRow[], row: Pick<InboxListRow, 'machine'>): InboxListRow[] {
+  return pins.filter((pin) => (pin.machine ?? null) === (row.machine ?? null));
+}
+
+/** Whether the star at `index` is first or last of its machine's: a move stops there. */
+export function pinEnds(pins: readonly InboxListRow[], index: number): { first: boolean; last: boolean } {
+  const machine = pins[index]?.machine ?? null;
+  return { first: index === 0 || (pins[index - 1]!.machine ?? null) !== machine, last: index === pins.length - 1 || (pins[index + 1]!.machine ?? null) !== machine };
 }
 
 /** Where an unpinned thread still is, for the toast: "Still in Waiting on you", "Still in Archived". */
